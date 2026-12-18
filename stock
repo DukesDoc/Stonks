@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Show a stock quote and its high and low over the last 52 weeks.
+
+Usage: stock AKAM
+Without a ticker argument, the script prompts for one. Data comes from Yahoo
+Finance's unofficial chart endpoint; quotes may be delayed or unavailable.
+"""
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import math
+import os
+import re
+import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def fetch_chart(ticker):
+    url = (
+        "https://query1.finance.yahoo.com/v8/finance/chart/"
+        + quote(ticker, safe="")
+        + "?range=1y&interval=1d"
+    )
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urlopen(request, timeout=15) as response:
+            data = json.load(response)
+    except HTTPError as exc:
+        raise ValueError(f"Yahoo Finance returned HTTP {exc.code} for {ticker}.") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise ValueError(f"Could not retrieve stock data: {exc}") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError("Yahoo Finance returned an invalid response.") from exc
+
+    try:
+        chart = data["chart"]
+        if chart["error"]:
+            raise ValueError(f"Yahoo Finance: {chart['error']['description']}")
+        return chart["result"][0]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Yahoo Finance returned incomplete chart data.") from exc
+
+
+def number(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Missing or invalid {name} in Yahoo Finance data.")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"Missing or invalid {name} in Yahoo Finance data.")
+    return value
+
+
+def summarize(chart, now=None):
+    try:
+        meta = chart["meta"]
+        exchange_zone = ZoneInfo(meta["exchangeTimezoneName"])
+        quote_time = datetime.fromtimestamp(meta["regularMarketTime"], exchange_zone)
+        price = number(meta["regularMarketPrice"], "latest price")
+        currency = meta["currency"]
+        name = next(
+            (value.strip() for value in (meta.get("longName"), meta.get("shortName"))
+             if isinstance(value, str) and value.strip()),
+            "Unavailable",
+        )
+        timestamps = chart["timestamp"]
+        bars = chart["indicators"]["quote"][0]
+        opens, highs, lows = bars["open"], bars["high"], bars["low"]
+        if not (len(timestamps) == len(opens) == len(highs) == len(lows)):
+            raise ValueError("Yahoo Finance returned mismatched daily data.")
+        today = (now or datetime.now(timezone.utc)).astimezone(exchange_zone).date()
+        start = today - timedelta(weeks=52) + timedelta(days=1)
+        daily = []
+        for timestamp, opening, high, low in zip(timestamps, opens, highs, lows):
+            day = datetime.fromtimestamp(timestamp, exchange_zone).date()
+            if start <= day <= today:
+                daily.append((day, opening, high, low))
+        if not daily:
+            raise ValueError("No daily prices are available in the last 52 weeks.")
+        daily.sort(key=lambda bar: bar[0])
+        latest_day, latest_open, _, _ = daily[-1]
+        if latest_day != quote_time.date():
+            raise ValueError("Latest quote and daily opening price are from different trading days.")
+        opening = number(latest_open, "latest opening price")
+        high = max(number(bar[2], f"high for {bar[0]}") for bar in daily)
+        low = min(number(bar[3], f"low for {bar[0]}") for bar in daily)
+        first_trade = datetime.fromtimestamp(meta["firstTradeDate"], exchange_zone).date()
+    except (KeyError, IndexError, TypeError, OverflowError, OSError, ZoneInfoNotFoundError) as exc:
+        raise ValueError("Yahoo Finance returned incomplete or invalid chart data.") from exc
+
+    return {
+        "price": price,
+        "name": name,
+        "opening": opening,
+        "change": (price - opening) / opening * 100,
+        "high": high,
+        "low": low,
+        "start": start,
+        "end": today,
+        "quote_time": quote_time,
+        "currency": currency,
+        "days": len(daily),
+        "partial": first_trade > start,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("ticker", nargs="?", help="Stock ticker, for example AKAM")
+    args = parser.parse_args()
+    try:
+        ticker = args.ticker if args.ticker is not None else input("Stock ticker: ")
+        ticker = ticker.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9][A-Z0-9.^=-]{0,19}", ticker):
+            raise ValueError("Enter a valid ticker, for example AKAM.")
+        result = summarize(fetch_chart(ticker))
+    except (ValueError, EOFError) as exc:
+        print(f"Error: {exc or 'No ticker entered.'}", file=sys.stderr)
+        return 1
+
+    currency = result["currency"]
+    print(f"{ticker} ({currency})")
+    print(f"Company:            {result['name']}")
+    print(f"Latest price:       {result['price']:.2f}")
+    print(f"Latest session open: {result['opening']:.2f}")
+    change = result["change"]
+    change_text = f"{change:+.2f}%"
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb":
+        if change > 0:
+            change_text = f"\033[32m{change_text}\033[0m"
+        elif change < 0:
+            change_text = f"\033[31m{change_text}\033[0m"
+    print(f"Change since open:  {change_text}")
+    print(
+        f"52-week range ({result['start']} through {result['end']}, "
+        f"{result['days']} trading days):"
+    )
+    print(f"  Low:  {result['low']:.2f}")
+    print(f"  High: {result['high']:.2f}")
+    if result["partial"]:
+        print("Note: Trading began within this period; the range is partial.")
+    print(f"Quote time: {result['quote_time']:%Y-%m-%d %H:%M:%S %Z}")
+    print("Source: Yahoo Finance; quotes may be delayed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
