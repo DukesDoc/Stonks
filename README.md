@@ -1,4 +1,4 @@
-# Stock Quote
+# Stock Quote - CLI
 
 A small, dependency-free Python CLI that displays a stock's latest quote,
 session change, and 52-week high and low.
